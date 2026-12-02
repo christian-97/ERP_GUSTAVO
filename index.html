@@ -2584,6 +2584,12 @@ const api = {
     return this.request(`/api/goals${qs ? '?' + qs : ''}`);
   },
   async saveGoal(g) { return this.request('/api/goals', { method: 'POST', body: JSON.stringify(g) }); },
+  async copyPreviousGoals(targetMonth, sourceMonth) {
+    return this.request('/api/goals/copy-previous', {
+      method: 'POST',
+      body: JSON.stringify({ target_month: targetMonth, ...(sourceMonth ? { source_month: sourceMonth } : {}) })
+    });
+  },
   async deleteGoal(id) { return this.request(`/api/goals/${id}`, { method: 'DELETE' }); },
   async getWorkerRecords(params = {}) {
     const qs = new URLSearchParams(params).toString();
@@ -2690,6 +2696,26 @@ function shiftMonth(mStr, delta) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
+function monthBounds(mStr) {
+  const m = (mStr || localMonthStr()).trim();
+  const [y, mo] = m.split('-').map(Number);
+  const lastDay = new Date(y, mo, 0).getDate();
+  return {
+    min: `${m}-01`,
+    max: `${m}-${String(lastDay).padStart(2, '0')}`,
+    days: lastDay
+  };
+}
+
+function clampSaleDateToMonth(mStr, dateStr) {
+  const m = (mStr || localMonthStr()).trim();
+  if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr) && dateStr.startsWith(m + '-')) {
+    return dateStr;
+  }
+  if (m === localMonthStr()) return localDateStr();
+  return monthBounds(m).max;
+}
+
 function calcCuartosPollosPct(cuartosUnits, totalPollos) {
   const t = parseFloat(totalPollos) || 0;
   const u = parseFloat(cuartosUnits) || 0;
@@ -2748,6 +2774,10 @@ const S = {
   sales: [],
   goals: { storeTargets: [], productGoals: [], workerTargets: [] },
   workerRecords: [],
+  prevMonth: null,
+  prevSales: [],
+  prevGoals: { storeTargets: [], productGoals: [], workerTargets: [] },
+  prevWorkerRecords: [],
   storeRecord: { accumulated_sales: 0, monthly_target: 0, total_store_pollos: 0 },
   storeProducts: [],
   dailyProjections: [],
@@ -2781,13 +2811,16 @@ async function syncFromD1(renderAfter = true) {
   S.loading = true;
   try {
     const activeMonth = S.selectedMonth || localMonthStr();
+    const prevMonth = shiftMonth(activeMonth, -1);
     const now = today();
     const isCurrent = activeMonth === `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
     const [y, m] = activeMonth.split('-').map(Number);
     S.monthDays = new Date(y, m, 0).getDate();
     S.currentDay = isCurrent ? now.getDate() : S.monthDays;
+    S.selectedSaleDate = clampSaleDateToMonth(activeMonth, S.selectedSaleDate);
+    if (S.dash) S.dash.month = activeMonth;
 
-    const [uRes, pRes, sRes, gRes, kRes, wmrRes, smrRes, sprRes, dpRes, wcRes] = await Promise.all([
+    const [uRes, pRes, sRes, gRes, kRes, wmrRes, smrRes, sprRes, dpRes, wcRes, prevSRes, prevGRes, prevWmrRes] = await Promise.all([
       api.getUsers(),
       api.getProducts(true),
       api.getSales({ month: activeMonth }),
@@ -2797,7 +2830,10 @@ async function syncFromD1(renderAfter = true) {
       api.getStoreRecords({ month: activeMonth }).catch(() => ({ record: null })),
       api.getStoreProducts({ month: activeMonth }).catch(() => ({ products: [] })),
       api.getDailyProjections({ month: activeMonth }).catch(() => ({ days: [] })),
-      api.getWorkerComments({ month: activeMonth }).catch(() => ({ comments: [] }))
+      api.getWorkerComments({ month: activeMonth }).catch(() => ({ comments: [] })),
+      api.getSales({ month: prevMonth }).catch(() => ({ sales: [] })),
+      api.getGoals({ month: prevMonth }).catch(() => ({ storeTargets: [], productGoals: [], workerTargets: [] })),
+      api.getWorkerRecords({ month: prevMonth }).catch(() => ({ records: [] }))
     ]);
 
     S.users = uRes.users || [];
@@ -2809,6 +2845,14 @@ async function syncFromD1(renderAfter = true) {
       workerTargets: (gRes && gRes.workerTargets) || []
     };
     S.workerRecords = wmrRes.records || [];
+    S.prevMonth = prevMonth;
+    S.prevSales = (prevSRes && prevSRes.sales) || [];
+    S.prevGoals = {
+      storeTargets: (prevGRes && prevGRes.storeTargets) || [],
+      productGoals: (prevGRes && prevGRes.productGoals) || [],
+      workerTargets: (prevGRes && prevGRes.workerTargets) || []
+    };
+    S.prevWorkerRecords = (prevWmrRes && prevWmrRes.records) || [];
     S.storeRecord = smrRes.record || { accumulated_sales: 0, monthly_target: 0, total_store_pollos: 0 };
     S.storeProducts = sprRes.products || [];
     S.dailyProjections = dpRes.days || [];
@@ -2851,10 +2895,11 @@ function getStoreTarget(periodMonth) {
   return (S.kpi && S.kpi.kpis && parseFloat(S.kpi.kpis.totalTarget)) || 350000;
 }
 
-function goalForWorker(workerId, periodMonth) {
+function goalForWorker(workerId, periodMonth, goalsOverride) {
   const wid = String(workerId);
-  const m = periodMonth || localMonthStr();
-  const found = (S.goals.workerTargets || []).find(g => String(g.worker_id) === wid && (g.period_month === m || !g.period_month));
+  const m = periodMonth || S.selectedMonth || localMonthStr();
+  const srcGoals = goalsOverride || (m === S.prevMonth ? S.prevGoals : S.goals) || {};
+  const found = (srcGoals.workerTargets || []).find(g => String(g.worker_id) === wid && (g.period_month === m || !g.period_month));
   if (found) {
     return {
       amount: parseFloat(found.target_amount) || 0,
@@ -2869,26 +2914,39 @@ function goalForWorker(workerId, periodMonth) {
   return { amount: 0, cashAmount: 0, id: null, custom: false, period: m };
 }
 
-function goalForProduct(productId, workerId) {
+function goalForProduct(productId, workerId, goalsOverride) {
   const pid = String(productId);
   const wid = workerId != null ? String(workerId) : null;
+  const pGoals = (goalsOverride ? goalsOverride.productGoals : S.goals.productGoals) || [];
   let found;
   if (wid) {
-    found = (S.goals.productGoals || []).find(g => String(g.product_id) === pid && String(g.worker_id) === wid);
-    if (!found) found = (S.goals.productGoals || []).find(g => String(g.product_id) === pid && (g.worker_id === null || g.worker_id === undefined || g.worker_id === ''));
+    found = pGoals.find(g => String(g.product_id) === pid && String(g.worker_id) === wid);
+    if (!found) found = pGoals.find(g => String(g.product_id) === pid && (g.worker_id === null || g.worker_id === undefined || g.worker_id === ''));
   } else {
-    found = (S.goals.productGoals || []).find(g => String(g.product_id) === pid && (g.worker_id === null || g.worker_id === undefined || g.worker_id === ''));
+    found = pGoals.find(g => String(g.product_id) === pid && (g.worker_id === null || g.worker_id === undefined || g.worker_id === ''));
   }
   if (found) return found.target_quantity;
   const p = S.products.find(x => String(x.id) === pid);
   return (p && p.name === '1/4 Pollo') ? 200 : 40;
 }
 
-function qtyForWorkerProduct(workerId, productId) {
+function hasExplicitProductGoal(productId, workerId, goalsOverride) {
+  const pid = String(productId);
+  const wid = workerId != null ? String(workerId) : null;
+  const pGoals = (goalsOverride ? goalsOverride.productGoals : S.goals.productGoals) || [];
+  if (wid) {
+    return pGoals.some(g => String(g.product_id) === pid && (String(g.worker_id) === wid || g.worker_id === null || g.worker_id === undefined || g.worker_id === ''));
+  }
+  return pGoals.some(g => String(g.product_id) === pid && (g.worker_id === null || g.worker_id === undefined || g.worker_id === ''));
+}
+
+function qtyForWorkerProduct(workerId, productId, month) {
   const wid = String(workerId);
   const pid = String(productId);
-  return S.sales
-    .filter(s => String(s.worker_id) === wid && String(s.product_id) === pid)
+  const m = month || S.selectedMonth || localMonthStr();
+  const src = (m === S.prevMonth ? S.prevSales : S.sales) || [];
+  return src
+    .filter(s => String(s.worker_id) === wid && String(s.product_id) === pid && (s.sale_date || '').startsWith(m))
     .reduce((acc, s) => acc + (s.quantity || 0), 0);
 }
 
@@ -3057,10 +3115,11 @@ function wLogin(r) {
 // ================================================================
 // HELPERS: REGISTROS MENSUALES (COLABORADORES Y TIENDA)
 // ================================================================
-function getWorkerRecord(workerId, month) {
+function getWorkerRecord(workerId, month, recordsOverride) {
   const wid = String(workerId);
   const m = month || S.selectedMonth || localMonthStr();
-  return (S.workerRecords || []).find(r => String(r.worker_id) === wid && r.period_month === m) || {
+  const src = recordsOverride || (m === S.prevMonth ? S.prevWorkerRecords : S.workerRecords) || [];
+  return src.find(r => String(r.worker_id) === wid && r.period_month === m) || {
     worker_id: workerId,
     period_month: m,
     support_pollos: 0,
@@ -3102,14 +3161,27 @@ function getStoreProductRecord(productId, month) {
   };
 }
 
-function getWorkerMonthMetrics(workerId, role, month) {
+function getWorkerMonthMetrics(workerId, role, month, opts = {}) {
   const wid = String(workerId);
   const m = month || S.selectedMonth || localMonthStr();
-  const prods = catalog(role);
+  const isPrev = !opts.sales && m === S.prevMonth;
+  const salesSrc = opts.sales || (isPrev ? S.prevSales : S.sales) || [];
+  const goalsSrc = opts.goals || (isPrev ? S.prevGoals : S.goals) || S.goals;
+  const recordsSrc = opts.workerRecords || (isPrev ? S.prevWorkerRecords : S.workerRecords) || [];
   const pastMonth = isPastMonth(m);
-  
+
   // Sales in this month
-  const salesMonth = S.sales.filter(s => String(s.worker_id) === wid && (s.sale_date || '').startsWith(m));
+  const salesMonth = salesSrc.filter(s => String(s.worker_id) === wid && (s.sale_date || '').startsWith(m));
+
+  // Productos activos del rol + productos históricos desactivados que tuvieron ventas en este mes
+  const activeProds = catalog(role);
+  const activeIds = new Set(activeProds.map(p => String(p.id)));
+  const historicalProds = (S.products || []).filter(p =>
+    !p.active &&
+    !activeIds.has(String(p.id)) &&
+    salesMonth.some(s => String(s.product_id) === String(p.id))
+  );
+  const prods = [...activeProds, ...historicalProds];
   
   let totalGoal = 0;
   let totalSold = 0;
@@ -3117,7 +3189,7 @@ function getWorkerMonthMetrics(workerId, role, month) {
   
   const prodStats = prods.map(p => {
     const pid = String(p.id);
-    const g = goalForProduct(p.id, workerId);
+    const g = goalForProduct(p.id, workerId, goalsSrc);
     const q = salesMonth.filter(s => String(s.product_id) === pid).reduce((acc, s) => acc + (s.quantity || 0), 0);
     const pace = pastMonth ? g : goalPace(g, m);
     const pPct = pct(q, g);
@@ -3154,12 +3226,12 @@ function getWorkerMonthMetrics(workerId, role, month) {
   }
   
   // Support pollos and cash achieved from worker_monthly_records
-  const rec = getWorkerRecord(workerId, m);
+  const rec = getWorkerRecord(workerId, m, recordsSrc);
   const supportPollos = rec.support_pollos || 0;
   const cashAchieved = rec.cash_achieved || 0;
   
   // Individual cash goal
-  const cashGoalInfo = goalForWorker(workerId, m);
+  const cashGoalInfo = goalForWorker(workerId, m, goalsSrc);
   const cashGoal = cashGoalInfo.cashAmount || 0;
   const cashPct = cashGoal > 0 ? Math.round((cashAchieved / cashGoal) * 100) : 0;
   const cashSem = pastMonth
@@ -3211,16 +3283,18 @@ function getWorkerMonthMetrics(workerId, role, month) {
 // ================================================================
 function vVentasUser() {
   const w = S.session;
-  const metrics = getWorkerMonthMetrics(w.id, w.role, S.selectedMonth);
-  const sDate = S.selectedSaleDate || localDateStr();
+  const activeMonth = S.selectedMonth || localMonthStr();
+  const metrics = getWorkerMonthMetrics(w.id, w.role, activeMonth);
+  const sDate = clampSaleDateToMonth(activeMonth, S.selectedSaleDate);
+  const bounds = monthBounds(activeMonth);
 
   let html = `
   <div class="sales-header-card">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-      <div>${renderMonthSelector(S.selectedMonth, 'ventas-month-picker')}</div>
+      <div>${renderMonthSelector(activeMonth, 'ventas-month-picker')}</div>
       <div style="display:flex;align-items:center;gap:8px">
         <label for="sales-date" style="font-size:11px;font-weight:600;color:var(--text-3);text-transform:uppercase;letter-spacing:0.03em">Fecha de registro:</label>
-        <input type="date" id="sales-date" value="${sDate}" class="input sm" style="width:130px;padding:5px 8px;font-size:12px">
+        <input type="date" id="sales-date" value="${sDate}" min="${bounds.min}" max="${bounds.max}" class="input sm" style="width:136px;padding:5px 8px;font-size:12px">
       </div>
     </div>
   </div>`;
@@ -3310,6 +3384,7 @@ function vVentasUser() {
           <div class="prod-name" style="display:flex;align-items:center;gap:6px">
             <span class="semaforo-dot ${ps.sem}"></span>
             <span>${esc(ps.prod.name)}</span>
+            ${!ps.prod.active ? '<span class="badge def" style="font-size:10px;padding:1px 6px;opacity:0.75">Histórico</span>' : ''}
           </div>
           <div class="prod-meta">Meta: ${ps.goal} u. · Esperado a la fecha: <b style="color:${ps.ahead ? 'var(--green)' : 'var(--red)'}">${ps.pace} u.</b></div>
           <div class="prod-prog-row">
@@ -3391,7 +3466,9 @@ function vVentasUser() {
 function vVentasAdmin() {
   const sub  = S.sub || 'mozo';
   const role = sub === 'mozo' ? 'MOZO' : 'ANFITRIONA';
-  const sDate = S.selectedSaleDate || localDateStr();
+  const activeMonth = S.selectedMonth || localMonthStr();
+  const sDate = clampSaleDateToMonth(activeMonth, S.selectedSaleDate);
+  const bounds = monthBounds(activeMonth);
 
   let html = `
   <div class="subtab-row">
@@ -3402,10 +3479,10 @@ function vVentasAdmin() {
   html += `
   <div class="sales-header-card">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-      <div>${renderMonthSelector(S.selectedMonth, 'ventas-month-picker')}</div>
+      <div>${renderMonthSelector(activeMonth, 'ventas-month-picker')}</div>
       <div style="display:flex;align-items:center;gap:8px">
         <label for="sales-date" style="font-size:11px;font-weight:600;color:var(--text-3);text-transform:uppercase;letter-spacing:0.03em">Fecha de registro:</label>
-        <input type="date" id="sales-date" value="${sDate}" class="input sm" style="width:130px;padding:5px 8px;font-size:12px">
+        <input type="date" id="sales-date" value="${sDate}" min="${bounds.min}" max="${bounds.max}" class="input sm" style="width:136px;padding:5px 8px;font-size:12px">
       </div>
     </div>
   </div>`;
@@ -3516,6 +3593,7 @@ function vVentasAdmin() {
               <div class="prod-name" style="font-size:13px;display:flex;align-items:center;gap:6px">
                 <span class="semaforo-dot ${ps.sem}"></span>
                 <span>${esc(ps.prod.name)}</span>
+                ${!ps.prod.active ? '<span class="badge def" style="font-size:10px;padding:1px 6px;opacity:0.75">Histórico</span>' : ''}
               </div>
               <div class="prod-meta">Meta: ${ps.goal} u. · Esperado a la fecha: <b style="color:${ps.ahead ? 'var(--green)' : 'var(--red)'}">${ps.pace} u.</b></div>
               <div class="prod-prog-row" style="margin-top:6px">
@@ -3577,10 +3655,30 @@ function vVentasAdmin() {
 function vGeneral() {
   const isAdmin = S.session.role === 'ADMIN';
   const sub = S.metasSub || 'catalogo';
-  const prods = (S.products || []).filter(p => p.active);
   const activeMonth = S.selectedMonth || localMonthStr();
+  const prevMonth = shiftMonth(activeMonth, -1);
+  const activeProds = (S.products || []).filter(p => p.active);
+  const activeIds = new Set(activeProds.map(p => String(p.id)));
+  const historicalProds = (S.products || []).filter(p =>
+    !p.active &&
+    !activeIds.has(String(p.id)) &&
+    (S.sales || []).some(s => String(s.product_id) === String(p.id) && (s.sale_date || '').startsWith(activeMonth))
+  );
+  const prods = [...activeProds, ...historicalProds];
 
   let html = `
+  <div class="sales-header-card" style="margin-bottom:14px">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        ${renderMonthSelector(activeMonth, 'metas-month-picker')}
+        <span class="badge acc" style="font-size:11.5px;padding:4px 10px">${isAdmin ? 'Editando metas de:' : 'Viendo metas de:'} ${formatMonthName(activeMonth)}</span>
+      </div>
+      ${isAdmin ? `
+      <button type="button" class="btn gho sm" id="btn-copy-prev-goals" data-target="${activeMonth}" data-source="${prevMonth}" title="Copia metas de productos, efectivo y tienda de ${formatMonthName(prevMonth)} sin sobrescribir las que ya existen en ${formatMonthName(activeMonth)}">
+        📋 Copiar metas de ${formatMonthName(prevMonth)}
+      </button>` : ''}
+    </div>
+  </div>
   <div class="subtab-row">
     <button class="st ${sub === 'catalogo' ? 'a' : ''}" data-metassub="catalogo">Catálogo Activo</button>
     <button class="st ${sub === 'colaboradores' ? 'a' : ''}" data-metassub="colaboradores">Metas de Efectivo (Colaboradores)</button>
@@ -3589,7 +3687,7 @@ function vGeneral() {
 
   // ── SUBTAB 1: CATÁLOGO ACTIVO (SIN COLUMNA DE PRECIOS) ──
   if (sub === 'catalogo') {
-    html += `<div class="sec-hd"><div class="sec-label">Catálogo Activo — Metas Mensuales en Unidades</div></div>`;
+    html += `<div class="sec-hd"><div class="sec-label">Catálogo — Metas Mensuales en Unidades (${formatMonthName(activeMonth)})</div></div>`;
     html += `<div class="card" style="padding:0">`;
     if (prods.length === 0) {
       html += `<div class="empty-box"><div class="empty-icon">📋</div><div class="empty-title">Sin productos en catálogo</div></div>`;
@@ -3603,16 +3701,23 @@ function vGeneral() {
       </tr></thead><tbody>`;
       prods.forEach(p => {
         const g = goalForProduct(p.id, null);
-        html += `<tr>
-          <td class="fw600">${esc(p.name)}</td>
+        const hasExplicit = hasExplicitProductGoal(p.id, null);
+        html += `<tr style="${!p.active ? 'opacity:0.78' : ''}">
+          <td class="fw600">
+            ${esc(p.name)}
+            ${!p.active ? ' <span class="badge def" style="font-size:10px;padding:1px 6px">Histórico</span>' : ''}
+          </td>
           <td><span class="badge def">${esc(p.category || 'GENERAL')}</span></td>
           <td><span class="badge ${p.target_role === 'MOZO' ? 'acc' : 'def'}">${esc(p.target_role || 'TODOS')}</span></td>
-          <td class="r dt-num fw600" style="color:var(--accent)">${g} u.</td>
+          <td class="r dt-num fw600" style="color:var(--accent)">
+            ${g} u.
+            ${!hasExplicit ? '<span style="display:block;font-size:10px;font-weight:500;color:var(--text-3)">Sin meta guardada</span>' : ''}
+          </td>
           ${isAdmin ? `
           <td class="r">
             <div class="flex-end" style="justify-content:flex-end;gap:6px">
               <button class="btn gho sm" data-editgoal="${p.id}" data-role="${p.target_role || 'MOZO'}">Editar meta</button>
-              <button class="btn dan sm" data-delprod="${p.id}" title="Desactivar producto">✕</button>
+              ${p.active ? `<button class="btn dan sm" data-delprod="${p.id}" title="Desactivar producto">✕</button>` : ''}
             </div>
           </td>` : ''}
         </tr>`;
@@ -3687,13 +3792,7 @@ function vGeneral() {
       ? 'color:var(--green)'
       : (isClosedPastMonth ? 'color:var(--red)' : (storeComp >= 80 ? 'color:var(--green)' : storeComp >= 50 ? 'color:var(--gold)' : 'color:var(--accent)'));
 
-    html += `
-    <div class="sales-header-card">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-        <div>${renderMonthSelector(activeMonth, 'metas-month-picker')}</div>
-        <div style="font-size:12px;color:var(--text-3)">Panel comercial de tienda (100% independiente del salón)</div>
-      </div>
-    </div>`;
+    html += `<div style="font-size:12px;color:var(--text-3);margin-bottom:12px">Panel comercial de tienda — ${formatMonthName(activeMonth)} (100% independiente del salón)</div>`;
 
     // Stats principales
     html += `
@@ -4216,7 +4315,8 @@ function renderM() {
     title = 'Configuración de endpoint';
     f = `<div class="field"><label>URL del Worker sazon-api</label><input id="mf-api" type="text" value="${esc(API_URL)}"></div>`;
   } else if (m.type === 'add-prod') {
-    title = 'Nuevo producto para catálogo';
+    const activeMonth = S.selectedMonth || localMonthStr();
+    title = `Nuevo producto para catálogo (${formatMonthName(activeMonth)})`;
     f = `
     <div class="field"><label>Nombre del producto</label><input id="mf-name" type="text" placeholder="Ej: 1/2 Pollo a la Brasa"></div>
     <div class="field"><label>Categoría</label><input id="mf-cat" type="text" placeholder="POLLOS, BEBIDAS, PARRILLAS..."></div>
@@ -4226,12 +4326,13 @@ function renderM() {
         <option value="ANFITRIONA">Anfitriona</option>
       </select>
     </div>
-    <div class="field"><label>Meta mensual en unidades</label><input id="mf-initial-goal" type="number" step="1" min="1" value="40"></div>`;
+    <div class="field"><label>Meta mensual en unidades (${formatMonthName(activeMonth)})</label><input id="mf-initial-goal" type="number" step="1" min="1" value="40"></div>`;
   } else if (m.type === 'edit-goal') {
+    const activeMonth = S.selectedMonth || localMonthStr();
     const prod = S.products.find(p => p.id === m.data.id);
     const curr = goalForProduct(m.data.id, null);
-    title = 'Editar meta — ' + esc(prod ? prod.name : '');
-    f = `<div class="field"><label>Meta mensual en unidades</label><input id="mf-goal" type="number" value="${curr}"></div>`;
+    title = `Editar meta (${formatMonthName(activeMonth)}) — ` + esc(prod ? prod.name : '');
+    f = `<div class="field"><label>Meta mensual en unidades para ${formatMonthName(activeMonth)}</label><input id="mf-goal" type="number" min="0" value="${curr}"></div>`;
   } else if (m.type === 'add-user') {
     title = 'Nuevo colaborador';
     f = `
@@ -4265,8 +4366,9 @@ function renderM() {
     title = 'Completar tarea';
     f = `<div class="field"><label>Observación (opcional)</label><input id="mf-note" type="text" placeholder="Ej: Realizado junto al equipo"></div>`;
   } else if (m.type === 'edit-store-target') {
+    const activeMonth = S.selectedMonth || localMonthStr();
     const curr = (S.kpi && S.kpi.kpis && S.kpi.kpis.totalTarget) || 350000;
-    title = 'Meta financiera mensual de tienda';
+    title = `Meta financiera mensual de tienda (${formatMonthName(activeMonth)})`;
     f = `<div class="field"><label>Monto proyectado de tienda (S/)</label><input id="mf-target" type="number" value="${curr}"></div>`;
   } else if (m.type === 'edit-day-target') {
     const day = m.data.day;
@@ -4305,12 +4407,14 @@ function renderM() {
       <input id="mf-cash-target" type="number" step="50" min="0" value="${currCashMeta}" placeholder="Ej: 3500">
     </div>`;
   } else if (m.type === 'adjust-sale') {
+    const activeMonth = S.selectedMonth || localMonthStr();
     const prod = S.products.find(p => p.id === m.data.productId);
     const wid = m.data.workerId || (S.session ? S.session.id : '');
     const worker = S.users.find(u => u.id === wid) || S.session;
-    const currentQty = qtyForWorkerProduct(wid, m.data.productId);
-    const todayStr = S.selectedSaleDate || localDateStr();
-    title = 'Ajustar / Descontar Venta';
+    const currentQty = qtyForWorkerProduct(wid, m.data.productId, activeMonth);
+    const todayStr = clampSaleDateToMonth(activeMonth, S.selectedSaleDate);
+    const bounds = monthBounds(activeMonth);
+    title = `Ajustar / Descontar Venta (${formatMonthName(activeMonth)})`;
     f = `
     <div style="font-size:12.5px;color:var(--text-2);margin-bottom:14px;background:var(--bg-surface-2);padding:10px 12px;border-radius:8px;border:1px solid var(--border)">
       <div style="display:flex;justify-content:space-between;margin-bottom:4px">
@@ -4319,17 +4423,17 @@ function renderM() {
       </div>
       <div style="display:flex;justify-content:space-between">
         <span><b>Colaborador:</b> ${esc(worker ? worker.name : '')}</span>
-        <span><b>Registrado actual:</b> <strong style="color:var(--accent)">${currentQty} u.</strong></span>
+        <span><b>Registrado en ${formatMonthName(activeMonth)}:</b> <strong style="color:var(--accent)">${currentQty} u.</strong></span>
       </div>
     </div>
     <div class="field">
       <label>Unidades a descontar (número entero positivo)</label>
       <input id="mf-adjust-qty" type="number" min="1" max="${Math.max(1, currentQty)}" step="1" inputmode="numeric" placeholder="1" value="1">
-      <small style="color:var(--text-3);font-size:11.5px;display:block;margin-top:4px">Se insertará un registro de corrección negativo (−N) en el historial de ventas.</small>
+      <small style="color:var(--text-3);font-size:11.5px;display:block;margin-top:4px">Se insertará un registro de corrección negativo (−N) en ${formatMonthName(activeMonth)}.</small>
     </div>
     <div class="field">
-      <label>Fecha del ajuste</label>
-      <input id="mf-adjust-date" type="date" value="${todayStr}">
+      <label>Fecha del ajuste (${formatMonthName(activeMonth)})</label>
+      <input id="mf-adjust-date" type="date" value="${todayStr}" min="${bounds.min}" max="${bounds.max}">
     </div>
     <div class="field">
       <label>Motivo de la corrección</label>
@@ -4424,14 +4528,18 @@ function vDashboard() {
   // Helper para computar unidades y efectivo respetando filtros (sin medios de pago)
   function workerSalesFiltered(wId, targetMonth) {
     const widStr = String(wId);
+    const isPrev = targetMonth === prevMonth && S.prevMonth === prevMonth;
+    const salesSrc = isPrev ? (S.prevSales || []) : (S.sales || []);
     let units = 0;
 
-    S.sales.forEach(s => {
+    salesSrc.forEach(s => {
       if (String(s.worker_id) !== widStr) return;
-      if (targetMonth && !s.sale_date.startsWith(targetMonth)) return;
-      if (df.from && s.sale_date < df.from) return;
-      if (df.to && s.sale_date > df.to) return;
-      if (df.period === 'hoy' && s.sale_date !== localDateStr()) return;
+      if (targetMonth && !(s.sale_date || '').startsWith(targetMonth)) return;
+      if (!isPrev) {
+        if (df.from && s.sale_date < df.from) return;
+        if (df.to && s.sale_date > df.to) return;
+        if (df.period === 'hoy' && s.sale_date !== localDateStr()) return;
+      }
 
       if (selectedProd && String(s.product_id) !== String(selectedProd.id)) return;
       units += (s.quantity || 0);
@@ -4451,7 +4559,7 @@ function vDashboard() {
     const metaCash = gInfo.cashAmount || 0;
     const { units, cashAchieved, supportPollos } = workerSalesFiltered(w.id, activeMonth);
     const prevData = workerSalesFiltered(w.id, prevMonth);
-    const prevGInfo = goalForWorker(w.id, prevMonth);
+    const prevGInfo = goalForWorker(w.id, prevMonth, S.prevGoals);
 
     // Cumplimiento general de catálogo
     const metrics = getWorkerMonthMetrics(w.id, w.role, activeMonth);
@@ -4468,10 +4576,10 @@ function vDashboard() {
       prodCumpl = prodMeta > 0 ? Math.round((units / prodMeta) * 100) : 0;
     }
 
-    // Variación vs mes anterior
+    // Variación vs mes anterior (datos reales del mes anterior)
     let variation = 0;
     if (selectedProd) {
-      const prevProdMeta = goalForProduct(selectedProd.id, w.id);
+      const prevProdMeta = goalForProduct(selectedProd.id, w.id, S.prevGoals);
       const prevProdCumpl = prevProdMeta > 0 ? Math.round((prevData.units / prevProdMeta) * 100) : 0;
       variation = prodCumpl - prevProdCumpl;
     } else if (df.rankType === 'efectivo') {
@@ -5250,16 +5358,45 @@ function wireContent(root) {
   root.querySelectorAll('[data-shift-month]').forEach(b => b.addEventListener('click', async () => {
     const shift = parseInt(b.dataset.shiftMonth, 10) || 0;
     S.selectedMonth = shiftMonth(S.selectedMonth || localMonthStr(), shift);
+    S.selectedSaleDate = clampSaleDateToMonth(S.selectedMonth, S.selectedSaleDate);
+    if (S.dash) S.dash.month = S.selectedMonth;
     await syncFromD1();
     render();
   }));
   root.querySelectorAll('.month-native-input').forEach(inp => inp.addEventListener('change', async () => {
     if (inp.value) {
       S.selectedMonth = inp.value;
+      S.selectedSaleDate = clampSaleDateToMonth(S.selectedMonth, S.selectedSaleDate);
+      if (S.dash) S.dash.month = S.selectedMonth;
       await syncFromD1();
       render();
     }
   }));
+
+  /* ── COPIAR METAS DEL MES ANTERIOR ── */
+  const btnCopyPrevGoals = root.querySelector('#btn-copy-prev-goals');
+  if (btnCopyPrevGoals) {
+    btnCopyPrevGoals.addEventListener('click', async () => {
+      const targetM = btnCopyPrevGoals.dataset.target || S.selectedMonth || localMonthStr();
+      const sourceM = btnCopyPrevGoals.dataset.source || shiftMonth(targetM, -1);
+      if (!confirm(`¿Copiar las metas de ${formatMonthName(sourceM)} hacia ${formatMonthName(targetM)}?\n\nSolo se completarán las metas que aún no existan en ${formatMonthName(targetM)}; las que ya editaste NO se sobrescribirán.`)) return;
+      btnCopyPrevGoals.disabled = true;
+      try {
+        const res = await api.copyPreviousGoals(targetM, sourceM);
+        const c = (res && res.copied) || {};
+        const total = (c.product_goals || 0) + (c.worker_targets || 0) + (c.store_target || 0) + (c.store_products || 0);
+        if (total > 0) {
+          toast(`✓ Copiadas de ${formatMonthName(sourceM)}: ${c.product_goals || 0} prod., ${c.worker_targets || 0} efectivo, ${c.store_products || 0} tienda`);
+        } else {
+          toast(`No había metas nuevas por copiar desde ${formatMonthName(sourceM)}`);
+        }
+        await syncFromD1();
+      } catch (e) {
+        toast('Error copiando metas: ' + e.message);
+        btnCopyPrevGoals.disabled = false;
+      }
+    });
+  }
 
   /* ── GUARDAR POLLOS DE APOYO Y EFECTIVO LOGRADO ── */
   root.querySelectorAll('.btn-save-worker-pollos').forEach(btn => {
@@ -5520,7 +5657,12 @@ function wireContent(root) {
   const sDateInp = root.querySelector('#sales-date');
   if (sDateInp) {
     sDateInp.addEventListener('change', () => {
-      S.selectedSaleDate = sDateInp.value;
+      const clamped = clampSaleDateToMonth(S.selectedMonth, sDateInp.value);
+      if (sDateInp.value && clamped !== sDateInp.value) {
+        sDateInp.value = clamped;
+        toast(`La fecha se ajustó a ${formatMonthName(S.selectedMonth)}. Cambia el mes arriba si deseas otro período.`);
+      }
+      S.selectedSaleDate = clamped;
     });
   }
 
@@ -5559,7 +5701,7 @@ function wireContent(root) {
       const qty = parseInt(input.value, 10);
       if (isNaN(qty) || qty <= 0) return;
 
-      const sDate = S.selectedSaleDate || (root.querySelector('#sales-date') ? root.querySelector('#sales-date').value : localDateStr());
+      const sDate = clampSaleDateToMonth(S.selectedMonth, (root.querySelector('#sales-date') ? root.querySelector('#sales-date').value : '') || S.selectedSaleDate);
 
       btnSend.disabled = true;
       btnSend.style.opacity = '0.6';
@@ -5658,7 +5800,7 @@ function wireContent(root) {
         const validInputs = rowInputs.filter(inp => (parseInt(inp.value, 10) || 0) > 0);
         if (validInputs.length === 0) return;
 
-        const sDate = S.selectedSaleDate || (root.querySelector('#sales-date') ? root.querySelector('#sales-date').value : localDateStr());
+        const sDate = clampSaleDateToMonth(S.selectedMonth, (root.querySelector('#sales-date') ? root.querySelector('#sales-date').value : '') || S.selectedSaleDate);
 
         btnSaveAll.disabled = true;
         btnSaveAll.style.opacity = '0.7';
@@ -5744,7 +5886,7 @@ function wireContent(root) {
         const qty = parseInt(input.value, 10);
         if (isNaN(qty) || qty <= 0) return;
 
-        const sDate = S.selectedSaleDate || (root.querySelector('#sales-date') ? root.querySelector('#sales-date').value : localDateStr());
+        const sDate = clampSaleDateToMonth(S.selectedMonth, (root.querySelector('#sales-date') ? root.querySelector('#sales-date').value : '') || S.selectedSaleDate);
 
         btnSend.disabled = true;
         btnSend.style.opacity = '0.6';
@@ -5843,7 +5985,7 @@ function wireContent(root) {
           const validInputs = workerInputs.filter(inp => (parseInt(inp.value, 10) || 0) > 0);
           if (validInputs.length === 0) return;
 
-          const sDate = S.selectedSaleDate || (root.querySelector('#sales-date') ? root.querySelector('#sales-date').value : localDateStr());
+          const sDate = clampSaleDateToMonth(S.selectedMonth, (root.querySelector('#sales-date') ? root.querySelector('#sales-date').value : '') || S.selectedSaleDate);
 
           btnAdminSaveAll.disabled = true;
           btnAdminSaveAll.style.opacity = '0.7';
@@ -6060,17 +6202,19 @@ function wireContent(root) {
         const category = v('mf-cat') || 'GENERAL';
         const role     = v('mf-role') || (m.data && m.data.role) || 'MOZO';
         const initGoal = parseFloat(v('mf-initial-goal')) || 40;
+        const activeMonth = S.selectedMonth || localMonthStr();
         if (!name) throw new Error('Ingresa el nombre del producto.');
         const newProd  = await api.createProduct({ name, category, price: 0, target_role: role });
         if (newProd && newProd.product && newProd.product.id) {
-          await api.saveGoal({ type: 'PRODUCT_GOAL', product_id: newProd.product.id, target_quantity: initGoal });
+          await api.saveGoal({ type: 'PRODUCT_GOAL', period_month: activeMonth, month: activeMonth, product_id: newProd.product.id, target_quantity: initGoal });
         }
-        toast('Producto agregado al catálogo'); closeM(); await syncFromD1();
+        toast(`Producto agregado (${formatMonthName(activeMonth)})`); closeM(); await syncFromD1();
 
       } else if (m.type === 'edit-goal') {
         const g = parseFloat(v('mf-goal')) || 0;
-        await api.saveGoal({ type: 'PRODUCT_GOAL', product_id: m.data.id, target_quantity: g });
-        toast('Meta actualizada'); closeM(); await syncFromD1();
+        const activeMonth = S.selectedMonth || localMonthStr();
+        await api.saveGoal({ type: 'PRODUCT_GOAL', period_month: activeMonth, month: activeMonth, product_id: m.data.id, target_quantity: g });
+        toast(`Meta de ${formatMonthName(activeMonth)} actualizada`); closeM(); await syncFromD1();
 
       } else if (m.type === 'add-user') {
         const name = v('mf-name'), code = v('mf-code'), role = v('mf-role');
@@ -6107,13 +6251,14 @@ function wireContent(root) {
 
       } else if (m.type === 'edit-store-target') {
         const target = parseFloat(v('mf-target')) || 350000;
-        await api.saveGoal({ type: 'STORE_TARGET', target_amount: target });
-        toast('Meta de tienda actualizada'); closeM(); await syncFromD1();
+        const activeMonth = S.selectedMonth || localMonthStr();
+        await api.saveGoal({ type: 'STORE_TARGET', period_month: activeMonth, month: activeMonth, target_amount: target });
+        toast(`Meta de tienda de ${formatMonthName(activeMonth)} actualizada`); closeM(); await syncFromD1();
 
       } else if (m.type === 'edit-day-target') {
         const target = parseFloat(v('mf-day-target')) || 0;
-        const periodMonth = (S.kpi && S.kpi.month) || localMonthStr();
-        await api.saveGoal({ type: 'STORE_TARGET', period_month: periodMonth, day: m.data.day, target_amount: target });
+        const periodMonth = S.selectedMonth || (S.kpi && S.kpi.month) || localMonthStr();
+        await api.saveGoal({ type: 'STORE_TARGET', period_month: periodMonth, month: periodMonth, day: m.data.day, target_amount: target });
         toast(`Meta del día ${m.data.day} actualizada a ${money(target)}`); closeM(); await syncFromD1();
 
       } else if (m.type === 'edit-worker-goal') {
@@ -6134,7 +6279,7 @@ function wireContent(root) {
         });
 
         const targetUser = S.users.find(u => String(u.id) === String(workerId));
-        toast(`Meta de efectivo (${money(cashTargetAmount)}) guardada para ${targetUser ? targetUser.name : 'el colaborador'}`);
+        toast(`Meta de efectivo (${money(cashTargetAmount)}) guardada para ${targetUser ? targetUser.name : 'el colaborador'} (${formatMonthName(periodMonth)})`);
         closeM();
         await syncFromD1();
 
@@ -6142,7 +6287,8 @@ function wireContent(root) {
         const pid = v('mf-adjust-pid');
         const wid = v('mf-adjust-wid');
         const qtyToDeduct = parseInt(v('mf-adjust-qty'), 10) || 0;
-        const sDate = v('mf-adjust-date') || localDateStr();
+        const activeMonth = S.selectedMonth || localMonthStr();
+        const sDate = clampSaleDateToMonth(activeMonth, v('mf-adjust-date') || S.selectedSaleDate);
         const notes = v('mf-adjust-notes') || 'Ajuste de venta';
 
         if (qtyToDeduct <= 0) throw new Error('Ingresa una cantidad mayor a 0 para descontar.');

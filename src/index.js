@@ -7,6 +7,28 @@ import HTML from '../index.html';
 const DEFAULT_SECRET = 'sazon_d1_jwt_key_2026_super_secure';
 
 // ===================================================================
+// FECHA Y HORA LOCAL DE PERÚ (UTC-5)
+// ===================================================================
+function getPeruNow() {
+  return new Date(Date.now() - 5 * 3600000);
+}
+
+function getPeruMonthStr() {
+  const d = getPeruNow();
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function getPeruDateStr() {
+  return getPeruNow().toISOString().split('T')[0];
+}
+
+function shiftMonthStr(monthStr, delta) {
+  const [y, m] = (monthStr || getPeruMonthStr()).split('-').map(Number);
+  const d = new Date(Date.UTC(y, (m - 1) + delta, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+// ===================================================================
 // CORS HELPERS
 // ===================================================================
 function getCorsHeaders(request) {
@@ -614,8 +636,7 @@ export default {
     // REGISTROS MENSUALES POR COLABORADOR (Pollos Apoyo y Efectivo)
     // ===============================================================
     if (path === '/api/worker-records' && method === 'GET') {
-      const now = new Date();
-      const month = url.searchParams.get('month') || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      const month = url.searchParams.get('month') || getPeruMonthStr();
       const workerParam = url.searchParams.get('worker_id');
       const filterWorker = workerParam;
       let sql = 'SELECT * FROM worker_monthly_records WHERE period_month = ?';
@@ -631,8 +652,7 @@ export default {
     if (path === '/api/worker-records' && method === 'POST') {
       try {
         const b = await request.json();
-        const now = new Date();
-        const month = (b.period_month || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`).trim();
+        const month = (b.period_month || b.month || getPeruMonthStr()).trim();
         const workerId = (isAdmin && b.worker_id) ? b.worker_id : auth.id;
         const supportPollos = parseFloat(b.support_pollos) || 0.0;
         const cashAchieved = parseFloat(b.cash_achieved) || 0.0;
@@ -658,8 +678,7 @@ export default {
     // TIENDA INDEPENDIENTE: MÉTRICAS GLOBALES
     // ===============================================================
     if (path === '/api/store-records' && method === 'GET') {
-      const now = new Date();
-      const month = url.searchParams.get('month') || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      const month = url.searchParams.get('month') || getPeruMonthStr();
       const record = await db.prepare('SELECT * FROM store_monthly_records WHERE period_month = ?').bind(month).first();
       const st = await db.prepare('SELECT target_amount FROM store_targets WHERE period_month = ? AND day IS NULL').bind(month).first();
       const mTarget = (record && record.monthly_target > 0) ? record.monthly_target : ((st && st.target_amount > 0) ? st.target_amount : 350000.0);
@@ -680,8 +699,7 @@ export default {
       if (!isAdmin) return errorResponse('Permiso denegado. Solo administrador.', 403, request);
       try {
         const b = await request.json();
-        const now = new Date();
-        const month = (b.period_month || b.month || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`).trim();
+        const month = (b.period_month || b.month || getPeruMonthStr()).trim();
         const accSales = parseFloat(b.accumulated_sales) || 0.0;
         const mTarget = parseFloat(b.monthly_target) || 0.0;
         const storePollos = parseFloat(b.total_store_pollos !== undefined ? b.total_store_pollos : b.total_pollos) || 0.0;
@@ -722,8 +740,7 @@ export default {
     // TIENDA INDEPENDIENTE: SEGUIMIENTO POR PRODUCTO
     // ===============================================================
     if (path === '/api/store-products' && method === 'GET') {
-      const now = new Date();
-      const month = url.searchParams.get('month') || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      const month = url.searchParams.get('month') || getPeruMonthStr();
       const { results } = await db.prepare(`
         SELECT p.id as product_id, p.name as product_name, p.category as product_category,
                ? as period_month,
@@ -758,8 +775,7 @@ export default {
       if (!isAdmin) return errorResponse('Permiso denegado. Solo administrador.', 403, request);
       try {
         const b = await request.json();
-        const now = new Date();
-        const month = (b.period_month || b.month || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`).trim();
+        const month = (b.period_month || b.month || getPeruMonthStr()).trim();
         const items = Array.isArray(b.records) ? b.records : (Array.isArray(b.products) ? b.products : [b]);
         const stmts = [];
 
@@ -790,8 +806,7 @@ export default {
     // PESTAÑA PROYECTADO: DÍA POR DÍA
     // ===============================================================
     if (path === '/api/daily-projections' && method === 'GET') {
-      const now = new Date();
-      const month = url.searchParams.get('month') || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      const month = url.searchParams.get('month') || getPeruMonthStr();
       const { results } = await db.prepare(
         'SELECT day, projected_amount, actual_amount FROM daily_projections WHERE period_month = ? ORDER BY day ASC'
       ).bind(month).all();
@@ -802,8 +817,7 @@ export default {
       if (!isAdmin) return errorResponse('Permiso denegado. Solo administrador.', 403, request);
       try {
         const b = await request.json();
-        const now = new Date();
-        const month = (b.period_month || b.month || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`).trim();
+        const month = (b.period_month || b.month || getPeruMonthStr()).trim();
         const days = Array.isArray(b.days) ? b.days : (Array.isArray(b.projections) ? b.projections : [b]);
 
         await db.prepare(`
@@ -875,9 +889,8 @@ export default {
       if (!isAdmin) return errorResponse('Solo el administrador puede registrar comentarios.', 403, request);
       try {
         const b = await request.json();
-        const now = new Date();
         const workerId = b.worker_id;
-        const month = (b.period_month || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`).trim();
+        const month = (b.period_month || b.month || getPeruMonthStr()).trim();
         const commentText = (b.comment || '').trim();
 
         if (!workerId || !commentText) return errorResponse('Colaborador y comentario son requeridos.', 400, request);
@@ -910,8 +923,7 @@ export default {
     // METAS (STORE TARGETS, WORKER TARGETS Y PRODUCT GOALS)
     // ===============================================================
     if (path === '/api/goals' && method === 'GET') {
-      const now = new Date();
-      const currentMonth = url.searchParams.get('month') || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      const currentMonth = url.searchParams.get('month') || getPeruMonthStr();
       const workerId = url.searchParams.get('worker_id') || null;
 
       await db.prepare(`
@@ -971,7 +983,7 @@ export default {
       try {
         const b = await request.json();
         const type = b.type; // 'STORE_TARGET', 'WORKER_TARGET' o 'PRODUCT_GOAL'
-        const periodMonth = b.period_month || b.month || `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`;
+        const periodMonth = (b.period_month || b.month || getPeruMonthStr()).trim();
 
         if (type === 'STORE_TARGET') {
           const day = b.day != null ? parseInt(b.day) : null;
@@ -1083,6 +1095,118 @@ export default {
         }
       } catch (e) {
         return errorResponse('Error guardando meta: ' + e.message, 500, request);
+      }
+    }
+
+    if (path === '/api/goals/copy-previous' && method === 'POST') {
+      if (!isAdmin) return errorResponse('Permiso denegado. Solo administrador.', 403, request);
+      try {
+        const b = await request.json().catch(() => ({}));
+        const targetMonth = (b.target_month || b.period_month || b.month || getPeruMonthStr()).trim();
+        const sourceMonth = (b.source_month || shiftMonthStr(targetMonth, -1)).trim();
+        if (sourceMonth === targetMonth) {
+          return errorResponse('El mes origen y destino deben ser distintos.', 400, request);
+        }
+
+        const copied = { product_goals: 0, worker_targets: 0, store_target: 0, store_products: 0 };
+
+        // 1. Copiar metas de producto (solo para productos activos y que no existan aún en targetMonth)
+        const srcPg = await db.prepare(`
+          SELECT pg.product_id, pg.worker_id, pg.target_quantity
+          FROM product_goals pg
+          JOIN products p ON p.id = pg.product_id
+          WHERE pg.period_month = ? AND p.active = 1
+        `).bind(sourceMonth).all();
+
+        for (const row of (srcPg.results || [])) {
+          const exists = row.worker_id
+            ? await db.prepare('SELECT id FROM product_goals WHERE period_month = ? AND product_id = ? AND worker_id = ?').bind(targetMonth, row.product_id, row.worker_id).first()
+            : await db.prepare('SELECT id FROM product_goals WHERE period_month = ? AND product_id = ? AND worker_id IS NULL').bind(targetMonth, row.product_id).first();
+          if (!exists) {
+            const newId = `pg_${targetMonth}_${row.product_id}_${row.worker_id || 'store'}`;
+            await db.prepare(`
+              INSERT OR IGNORE INTO product_goals (id, period_month, product_id, worker_id, target_quantity)
+              VALUES (?, ?, ?, ?, ?)
+            `).bind(newId, targetMonth, row.product_id, row.worker_id, row.target_quantity).run();
+            copied.product_goals++;
+          }
+        }
+
+        // 2. Copiar metas de efectivo por colaborador (solo colaboradores activos)
+        const srcWt = await db.prepare(`
+          SELECT wt.worker_id, wt.target_amount, wt.cash_target_amount
+          FROM worker_targets wt
+          JOIN users u ON u.id = wt.worker_id
+          WHERE wt.period_month = ? AND u.active = 1
+        `).bind(sourceMonth).all();
+
+        for (const row of (srcWt.results || [])) {
+          const exists = await db.prepare('SELECT id FROM worker_targets WHERE period_month = ? AND worker_id = ?').bind(targetMonth, row.worker_id).first();
+          if (!exists) {
+            const newId = `wt_${targetMonth}_${row.worker_id}`;
+            await db.prepare(`
+              INSERT OR IGNORE INTO worker_targets (id, period_month, worker_id, target_amount, cash_target_amount)
+              VALUES (?, ?, ?, ?, ?)
+            `).bind(newId, targetMonth, row.worker_id, row.target_amount || 0, row.cash_target_amount || 0).run();
+            copied.worker_targets++;
+          }
+        }
+
+        // 3. Copiar meta mensual de tienda (sin sobrescribir si targetMonth ya tiene meta > 0)
+        const srcSmr = await db.prepare('SELECT monthly_target FROM store_monthly_records WHERE period_month = ?').bind(sourceMonth).first();
+        const srcSt = await db.prepare('SELECT target_amount FROM store_targets WHERE period_month = ? AND day IS NULL').bind(sourceMonth).first();
+        const srcStoreTarget = (srcSmr && srcSmr.monthly_target > 0) ? srcSmr.monthly_target : ((srcSt && srcSt.target_amount > 0) ? srcSt.target_amount : 0);
+
+        if (srcStoreTarget > 0) {
+          const dstSmr = await db.prepare('SELECT monthly_target FROM store_monthly_records WHERE period_month = ?').bind(targetMonth).first();
+          if (!dstSmr || !(dstSmr.monthly_target > 0)) {
+            await db.prepare(`
+              INSERT INTO store_monthly_records (id, period_month, accumulated_sales, monthly_target, total_store_pollos, updated_at)
+              VALUES (?, ?, 0.0, ?, 0.0, datetime('now'))
+              ON CONFLICT(period_month) DO UPDATE SET
+                monthly_target = excluded.monthly_target,
+                updated_at = datetime('now')
+            `).bind(`smr_${targetMonth}`, targetMonth, srcStoreTarget).run();
+
+            const dstSt = await db.prepare('SELECT id FROM store_targets WHERE period_month = ? AND day IS NULL').bind(targetMonth).first();
+            const stId = dstSt ? dstSt.id : `st_${targetMonth}_month`;
+            await db.prepare(`
+              INSERT INTO store_targets (id, period_month, day, target_amount)
+              VALUES (?, ?, NULL, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                target_amount = excluded.target_amount,
+                period_month = excluded.period_month
+            `).bind(stId, targetMonth, srcStoreTarget).run();
+            copied.store_target = 1;
+          }
+        }
+
+        // 4. Copiar metas por producto de Tienda (solo target_units, sin tocar actual_units)
+        const srcSpr = await db.prepare(`
+          SELECT spr.product_id, spr.target_units
+          FROM store_product_records spr
+          JOIN products p ON p.id = spr.product_id
+          WHERE spr.period_month = ? AND p.active = 1 AND COALESCE(p.in_store, 1) = 1 AND spr.target_units > 0
+        `).bind(sourceMonth).all();
+
+        for (const row of (srcSpr.results || [])) {
+          const dstSpr = await db.prepare('SELECT target_units FROM store_product_records WHERE period_month = ? AND product_id = ?').bind(targetMonth, row.product_id).first();
+          if (!dstSpr || !(dstSpr.target_units > 0)) {
+            await db.prepare(`
+              INSERT INTO store_product_records (id, period_month, product_id, target_units, actual_units, updated_at)
+              VALUES (?, ?, ?, ?, 0.0, datetime('now'))
+              ON CONFLICT(period_month, product_id) DO UPDATE SET
+                target_units = excluded.target_units,
+                updated_at = datetime('now')
+            `).bind(`spr_${targetMonth}_${row.product_id}`, targetMonth, row.product_id, row.target_units).run();
+            copied.store_products++;
+          }
+        }
+
+        await logAudit(db, auth.id, 'COPY_PREVIOUS_GOALS', 'goals', `${sourceMonth}_to_${targetMonth}`, copied);
+        return jsonResponse({ ok: true, source_month: sourceMonth, target_month: targetMonth, copied }, 200, request);
+      } catch (e) {
+        return errorResponse('Error copiando metas del mes anterior: ' + e.message, 500, request);
       }
     }
 
@@ -1361,9 +1485,10 @@ export default {
     // KPI (CALCULADOS DIRECTAMENTE EN SQL EN D1)
     // ===============================================================
     if (path === '/api/kpi' && method === 'GET') {
-      const now = new Date();
-      const currentMonth = url.searchParams.get('month') || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-      const todayStr = url.searchParams.get('date') || now.toISOString().split('T')[0];
+      const peruNow = getPeruNow();
+      const peruMonth = getPeruMonthStr();
+      const currentMonth = url.searchParams.get('month') || peruMonth;
+      const todayStr = url.searchParams.get('date') || getPeruDateStr();
       const workerParam = url.searchParams.get('worker_id');
       const productIdParam = url.searchParams.get('product_id');
       const filterWorker = workerParam;
@@ -1391,13 +1516,13 @@ export default {
       const workerTargetsSum = workerTargetsSumRow ? workerTargetsSumRow.total : 0;
       const workerCashTargetsSum = workerTargetsSumRow ? workerTargetsSumRow.cash_total : 0;
 
-      // Días del mes y día actual
+      // Días del mes y día actual (hora de Perú)
       const [yStr, mStr] = currentMonth.split('-');
-      const y = parseInt(yStr) || now.getFullYear();
-      const m = parseInt(mStr) || (now.getMonth() + 1);
+      const y = parseInt(yStr) || peruNow.getUTCFullYear();
+      const m = parseInt(mStr) || (peruNow.getUTCMonth() + 1);
       const daysInMonth = new Date(y, m, 0).getDate();
-      const isCurrentMonth = currentMonth === `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-      const currentDay = isCurrentMonth ? now.getDate() : daysInMonth;
+      const isCurrentMonth = currentMonth === peruMonth;
+      const currentDay = isCurrentMonth ? peruNow.getUTCDate() : daysInMonth;
 
       // Ventas de productos en unidades en el mes
       let monthlySalesSql = 'SELECT COALESCE(SUM(quantity), 0) as total_units, COUNT(*) as count FROM sales WHERE sale_date LIKE ?';
